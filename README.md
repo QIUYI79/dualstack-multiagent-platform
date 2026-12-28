@@ -1,71 +1,84 @@
 # 双栈多 Agent 智能业务助手平台
 
-Java 业务底座 + Python 多 Agent 网关的双栈平台：Java 负责租户、权限、会话与审计，Python 负责 LangGraph 多 Agent 编排（路由 / RAG / 评审），服务间 HTTP 通信，前端只面对 Java。
+Java 业务底座 + Python 多 Agent 网关的双栈平台：Java 负责租户、权限、会话与审计，Python 负责 LangGraph 多 Agent 编排（Router / RAG / Tool / Review），服务间 HMAC 签名通信，前端只面对 Java。
 
 与自研 Agent Runtime 项目 [agent-runtime-rag-platform](https://github.com/QIUYI79/agent-runtime-rag-platform) 分工互补：前者手搓底层循环证明原理，本项目用企业框架证明工程化落地。
 
-## 当前状态
+## 架构
 
-- **Day 1 已完成**：Java 业务服务骨架跑通并通过五条验收（见下）
-- Day 2 进行中：Python FastAPI + LangGraph 骨架
-- 后续：RAG Agent、Tool Agent、双栈打通（HMAC 内部签名 + trace 透传）、测试与 Docker Compose
+```mermaid
+flowchart LR
+    UI["前端"] -->|"JWT"| J["Java 业务服务 :8080<br/>鉴权 · RBAC · 租户隔离 · 会话落库"]
+    J -->|"HTTP + HMAC 签名 + trace 透传"| P["Python Agent 网关 :8000<br/>LangGraph: Router / RAG / Tool / Review"]
+    J --> DB[("MySQL 8")]
+    P --> CH[("Chroma 按租户 collection")]
+    P --> LLM["LLM / Embedding / Rerank API"]
+```
+
+身份链：JWT 证明用户身份 → Java 从 JWT 注入 tenantId → HMAC 签名证明请求来自 Java → Python 按租户开独立 Chroma collection。外部直调 Python 不带签名一律 401。
 
 ## 技术栈
 
 | 层 | 选型 |
 |---|---|
 | Java 业务服务 | JDK 17、Spring Boot 4.2.1、MyBatis-Plus 3.5.17、MySQL 8、JWT（jjwt）、BCrypt |
-| Python Agent 网关 | Python 3.12、FastAPI、LangGraph、Chroma（建设中） |
-| 部署 | Docker Compose（规划中） |
+| Python Agent 网关 | Python 3.12、FastAPI、LangGraph、Chroma、bge-m3 Embedding、bge-reranker、DeepSeek-V3 |
 
 ## Java 业务服务（java-service）
-
-### 已实现
 
 - **多租户注册/登录**：注册即建租户并初始化 ADMIN / MEMBER 角色与权限绑定；JWT 携带 userId / tenantId / roleId
 - **RBAC 权限模型**：`sys_role` / `sys_permission` / `sys_role_permission` 三表，权限码 `chat:use`、`kb:upload`、`kb:delete`、`user:manage`；ADMIN 全有，MEMBER 仅 `chat:use`
 - **注解式权限校验**：方法上标 `@RequirePermission("kb:upload")`，`AuthInterceptor` 统一拦截 `/api/**`：先验 JWT（401），再查角色权限集（403）
 - **租户隔离**：tenant 只信 JWT 解析结果，请求体里的 tenantId 一律忽略；所有业务查询带 `tenant_id + user_id` 双条件，跨租户访问返回 404
-- **会话与消息**：会话 CRUD、消息发送与历史查询，全部落 MySQL
-- **统一返回 + 全局异常**：`ApiResponse<T>`、`BizException`、`@RestControllerAdvice`，参数校验失败返回 400
-
-### 接口
+- **双栈对话**：`POST /api/chat` 新建/校验会话、消息落 MySQL、签名调用 Python 网关、回带 traceId
+- **统一返回 + 全局异常**：`ApiResponse<T>`、`BizException`、`@RestControllerAdvice`
 
 | 方法 | 路径 | 权限 | 说明 |
 |---|---|---|---|
 | POST | `/api/auth/register` | 公开 | 注册租户 + 管理员 |
 | POST | `/api/auth/login` | 公开 | 登录拿 JWT |
 | POST | `/api/users` | `user:manage` | 建成员 |
-| POST | `/api/kb/upload` | `kb:upload` | 文档上传（占位，待接 Python） |
-| POST | `/api/conversations` | `chat:use` | 建会话 |
-| GET | `/api/conversations` | `chat:use` | 我的会话列表 |
-| DELETE | `/api/conversations/{id}` | `chat:use` | 删会话（校验归属） |
-| POST | `/api/conversations/{id}/messages` | `chat:use` | 发消息 |
-| GET | `/api/conversations/{id}/messages` | `chat:use` | 消息历史 |
+| POST | `/api/chat` | `chat:use` | 双栈对话（调 Python Agent） |
+| POST | `/api/kb/upload` | `kb:upload` | 文档入库（调 Python） |
+| POST/GET | `/api/conversations` | `chat:use` | 建会话 / 我的会话列表 |
+| GET/POST | `/api/conversations/{id}/messages` | `chat:use` | 消息历史 / 发消息 |
 
-### Day 1 验收（已实测通过）
+## Python Agent 网关（python-agent）
 
-1. 注册 ADMIN、建 MEMBER、登录拿 JWT
-2. MEMBER 调 `kb:upload` 返回 403，RBAC 生效
-3. 租户 B 查不到租户 A 的会话，伪造会话 id 返回 404
-4. 请求体塞假 tenantId 无效，数据落 JWT 租户
-5. 不带 token 访问 `/api/**` 返回 401
+LangGraph 状态图，Router 模型分类三路分流：
 
-### 本地运行
+- **Router**：规则短路（空问题）+ 模型分类 rag/tool/refuse，非法输出回落 rag
+- **RAG**：一租户一 Chroma collection 物理隔离，markdown 按标题切块，bge-m3 向量检索 top10、bge-reranker 精排 top3，带引用编号生成
+- **Tool**：模型转算术表达式，AST 白名单安全执行（不用 eval）
+- **Review**：verdict 三态裁决 accept/retry/refuse，引用编号不合格打回重答、上限一次
+- **验签**：`/v1/agent/chat`、`/v1/kb/documents` 先验 HMAC 签名（规范化：排序键 + 无空格 + UTF-8 原文），trace id 原样回带
+
+## 验收（已实测通过）
+
+1. 注册 ADMIN、建 MEMBER、登录拿 JWT；MEMBER 调 `kb:upload` 返回 403
+2. 跨租户查不到会话、伪造 id 返回 404、请求体塞假 tenantId 无效、无 token 返回 401
+3. 租户 1 入库员工手册后问年假带引用命中；租户 2 同问答没找到，隔离到向量库
+4. 计算走 tool、知识库走 rag、闲聊走 refuse 三路分流
+5. 双栈对话全链路：JWT → Java 落库 → HMAC 签名调 Python → 带引用答案 + trace 跨栈一致
+6. 直调 Python 不带签名返回 401 bad signature
+
+## 本地运行
+
+Java 服务：
 
 1. MySQL 8 执行 `java-service/src/main/resources/db/schema.sql` 建库建表
 2. 设置环境变量 `DB_PASSWORD` 为本地 MySQL 密码
 3. 启动 `JavaServiceApplication`，服务监听 8080
 
-## 架构规划
+Python 网关：
 
-```mermaid
-flowchart LR
-    UI["前端"] -->|"JWT"| J["Java 业务服务 :8080<br/>鉴权 · RBAC · 租户隔离 · 会话落库"]
-    J -->|"HTTP + HMAC 内部签名"| P["Python Agent 网关 :8000<br/>LangGraph: Router / RAG / Review"]
-    J --> DB[("MySQL")]
-    P --> CH[("Chroma 按租户隔离")]
-    P --> LLM["LLM API"]
+```powershell
+cd python-agent
+python -m venv .venv
+.venv\Scripts\activate
+pip install -r requirements.txt
+$env:SILICONFLOW_API_KEY="你的key"
+uvicorn main:app --port 8000
 ```
 
 ## 仓库结构
@@ -76,6 +89,9 @@ dualstack-multiagent-platform/
 │   └── src/main/java/com/qiuyi/javaservice/
 │       ├── common/ controller/ dto/ entity/ mapper/
 │       └── security/ service/ config/
-├── python-agent/     # Python：FastAPI + LangGraph（建设中）
+├── python-agent/     # Python：FastAPI + LangGraph
+│   ├── main.py       # 状态图 + 验签接口
+│   ├── rag.py        # 切块 / 向量检索 / rerank
+│   └── tools.py      # AST 白名单计算器
 └── README.md
 ```
