@@ -1,8 +1,12 @@
+import hashlib
+import io
 import os
 import uuid
 
 import chromadb
 import httpx
+from docx import Document
+from pypdf import PdfReader
 
 SILICONFLOW_KEY = os.environ["SILICONFLOW_API_KEY"]
 EMBED_MODEL = "BAAI/bge-m3"
@@ -45,16 +49,34 @@ def split_markdown(text: str, max_chars: int = 800) -> list[str]:
     return [c for c in out if c.strip()]
 
 
-def ingest(tenant_id: int, title: str, text: str) -> int:
-    chunks = split_markdown(text)
+def parse_file(filename: str, data: bytes) -> str:
+    name = filename.lower()
+    if name.endswith((".md", ".markdown", ".txt")):
+        return data.decode("utf-8", errors="ignore")
+    if name.endswith(".pdf"):
+        reader = PdfReader(io.BytesIO(data))
+        return "\n".join(page.extract_text() or "" for page in reader.pages)
+    if name.endswith(".docx"):
+        doc = Document(io.BytesIO(data))
+        return "\n".join(p.text for p in doc.paragraphs)
+    raise ValueError(f"不支持的文件类型: {filename}")
+
+
+def ingest(tenant_id: int, title: str, text: str) -> dict:
+    doc_hash = hashlib.md5(text.encode()).hexdigest()
     col = _collection(tenant_id)
+    existing = col.get(where={"doc_hash": doc_hash}, limit=1)
+    if existing["ids"]:
+        return {"chunks": 0, "duplicate": True}
+    chunks = split_markdown(text)
     col.add(
         ids=[uuid.uuid4().hex for _ in chunks],
         embeddings=_embed(chunks),
         documents=chunks,
-        metadatas=[{"title": title, "chunk": i} for i in range(len(chunks))],
+        metadatas=[{"title": title, "chunk": i, "doc_hash": doc_hash}
+                   for i in range(len(chunks))],
     )
-    return len(chunks)
+    return {"chunks": len(chunks), "duplicate": False}
 
 
 def retrieve(tenant_id: int, question: str, top_k: int = 3) -> list[dict]:

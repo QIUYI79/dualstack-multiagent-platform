@@ -6,7 +6,7 @@ import re
 from typing import TypedDict
 
 import httpx
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
 from langgraph.graph import END, StateGraph
 from pydantic import BaseModel
 
@@ -129,14 +129,8 @@ class ChatRequest(BaseModel):
     user_id: int
 
 
-class IngestRequest(BaseModel):
-    tenant_id: int
-    title: str
-    text: str
-
-
-def canonical(req: BaseModel) -> bytes:
-    return json.dumps(req.model_dump(), sort_keys=True, ensure_ascii=False,
+def canonical(payload: dict) -> bytes:
+    return json.dumps(payload, sort_keys=True, ensure_ascii=False,
                       separators=(",", ":")).encode()
 
 
@@ -147,17 +141,24 @@ def verify(body: bytes, x_sign: str):
 
 
 @app.post("/v1/kb/documents")
-def ingest_document(req: IngestRequest, x_sign: str = Header(default="")):
-    verify(canonical(req), x_sign)
-    n = rag.ingest(req.tenant_id, req.title, req.text)
-    return {"code": 0, "data": {"chunks": n}}
+async def ingest_document(tenant_id: int = Form(...),
+                          file: UploadFile = File(...),
+                          x_sign: str = Header(default="")):
+    verify(canonical({"tenant_id": tenant_id, "filename": file.filename}), x_sign)
+    data = await file.read()
+    try:
+        text = rag.parse_file(file.filename, data)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    result = rag.ingest(tenant_id, file.filename, text)
+    return {"code": 0, "data": result}
 
 
 @app.post("/v1/agent/chat")
 def chat(req: ChatRequest,
          x_sign: str = Header(default=""),
          x_trace_id: str = Header(default="")):
-    verify(canonical(req), x_sign)
+    verify(canonical(req.model_dump()), x_sign)
     result = agent.invoke({"question": req.question, "tenant_id": req.tenant_id,
                            "route": "", "answer": "", "citations": [],
                            "verdict": "", "attempts": 0, "reviewed": False})
