@@ -4,3 +4,5 @@ target/
 test.http
 __pycache__/
 .venv/
+chroma_data/
+.env
