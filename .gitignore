@@ -2,3 +2,5 @@
 target/
 *.iml
 test.http
+__pycache__/
+.venv/
