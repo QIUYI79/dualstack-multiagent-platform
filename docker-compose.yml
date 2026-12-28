@@ -1,0 +1,45 @@
+services:
+  mysql:
+    image: mysql:8.0
+    environment:
+      MYSQL_ROOT_PASSWORD: ${DB_PASSWORD:-root123456}
+      MYSQL_DATABASE: dualstack_agent
+    ports:
+      - "3307:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ./java-service/src/main/resources/db/schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  python-agent:
+    build: ./python-agent
+    environment:
+      SILICONFLOW_API_KEY: ${SILICONFLOW_API_KEY}
+      INTERNAL_SECRET: ${INTERNAL_SECRET:-dev-internal-secret}
+    ports:
+      - "8000:8000"
+    volumes:
+      - chroma_data:/app/chroma_data
+
+  java-service:
+    build: ./java-service
+    environment:
+      DB_PASSWORD: ${DB_PASSWORD:-root123456}
+      SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/dualstack_agent?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai
+      APP_AGENT_BASE_URL: http://python-agent:8000
+      APP_AGENT_INTERNAL_SECRET: ${INTERNAL_SECRET:-dev-internal-secret}
+    ports:
+      - "8080:8080"
+    depends_on:
+      mysql:
+        condition: service_healthy
+      python-agent:
+        condition: service_started
+
+volumes:
+  mysql_data:
+  chroma_data:
