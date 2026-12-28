@@ -27,6 +27,7 @@ public class AuthInterceptor implements HandlerInterceptor {
     @Override
     public boolean preHandle(HttpServletRequest request, HttpServletResponse response,
                              Object handler) throws Exception {
+        TenantContext.clear();
         String header = request.getHeader("Authorization");
         if (header == null || !header.startsWith("Bearer ")) {
             return reject(response, 401, "未登录");
@@ -37,8 +38,6 @@ public class AuthInterceptor implements HandlerInterceptor {
         } catch (Exception e) {
             return reject(response, 401, "token 无效或已过期");
         }
-        TenantContext.set(user);
-
         if (handler instanceof HandlerMethod hm) {
             RequirePermission ann = hm.getMethodAnnotation(RequirePermission.class);
             if (ann != null) {
@@ -48,6 +47,7 @@ public class AuthInterceptor implements HandlerInterceptor {
                 }
             }
         }
+        TenantContext.set(user);
         return true;
     }
 
