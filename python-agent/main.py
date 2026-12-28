@@ -1,9 +1,12 @@
+import hashlib
+import hmac
+import json
 import os
 import re
 from typing import TypedDict
 
 import httpx
-from fastapi import FastAPI
+from fastapi import FastAPI, Header, HTTPException
 from langgraph.graph import END, StateGraph
 from pydantic import BaseModel
 
@@ -12,6 +15,7 @@ import tools
 
 LLM_URL = "https://api.siliconflow.cn/v1/chat/completions"
 LLM_MODEL = "deepseek-ai/DeepSeek-V3"
+INTERNAL_SECRET = os.environ.get("INTERNAL_SECRET", "dev-internal-secret")
 
 
 def llm(messages: list[dict], temperature: float = 0.2) -> str:
@@ -131,15 +135,30 @@ class IngestRequest(BaseModel):
     text: str
 
 
+def canonical(req: BaseModel) -> bytes:
+    return json.dumps(req.model_dump(), sort_keys=True, ensure_ascii=False,
+                      separators=(",", ":")).encode()
+
+
+def verify(body: bytes, x_sign: str):
+    expect = hmac.new(INTERNAL_SECRET.encode(), body, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expect, x_sign):
+        raise HTTPException(status_code=401, detail="bad signature")
+
+
 @app.post("/v1/kb/documents")
-def ingest_document(req: IngestRequest):
+def ingest_document(req: IngestRequest, x_sign: str = Header(default="")):
+    verify(canonical(req), x_sign)
     n = rag.ingest(req.tenant_id, req.title, req.text)
     return {"code": 0, "data": {"chunks": n}}
 
 
 @app.post("/v1/agent/chat")
-def chat(req: ChatRequest):
+def chat(req: ChatRequest,
+         x_sign: str = Header(default=""),
+         x_trace_id: str = Header(default="")):
+    verify(canonical(req), x_sign)
     result = agent.invoke({"question": req.question, "tenant_id": req.tenant_id,
                            "route": "", "answer": "", "citations": [],
                            "verdict": "", "attempts": 0, "reviewed": False})
-    return {"code": 0, "data": result}
+    return {"code": 0, "data": result, "trace_id": x_trace_id}
