@@ -22,7 +22,7 @@ flowchart LR
 | 层 | 选型 |
 |---|---|
 | Java 业务服务 | JDK 17、Spring Boot 4.2.1、MyBatis-Plus 3.5.17、MySQL 8、JWT（jjwt）、BCrypt |
-| Python Agent 网关 | Python 3.12、FastAPI、LangGraph、Chroma、bge-m3 Embedding、bge-reranker、DeepSeek-V3 |
+| Python Agent 网关 | Python 3.12、FastAPI、LangGraph、LangChain（文档加载/结构切分）、Chroma、bge-m3 Embedding、bge-reranker、DeepSeek-V3 |
 
 ## Java 业务服务（java-service）
 
@@ -48,9 +48,9 @@ flowchart LR
 LangGraph 状态图，Router 模型分类三路分流：
 
 - **Router**：规则短路（空问题）+ 模型分类 rag/tool/refuse，非法输出回落 rag
-- **RAG**：一租户一 Chroma collection 物理隔离，markdown 按标题切块，bge-m3 向量检索 top10、bge-reranker 精排 top3，带引用编号生成
+- **RAG**：一租户一 Chroma collection 物理隔离，LangChain MarkdownHeaderTextSplitter 按标题层级切分 + RecursiveCharacterTextSplitter 超长再切，PyPDFLoader/Docx2txtLoader/TextLoader 加载 md/txt/pdf/docx，MD5 内容哈希去重，bge-m3 向量检索 top10、bge-reranker 精排 top3，带引用编号生成
 - **Tool**：模型转算术表达式，AST 白名单安全执行（不用 eval）
-- **Review**：verdict 三态裁决 accept/retry/refuse，引用编号不合格打回重答、上限一次
+- **Review**：verdict 三态裁决 accept/retry/refuse；语义引用校验三层（编号存在 → 句中数字必须在被引原文出现 → bge 余弦相似度），不合格打回重答一次、再不过明确拒答，不把未校验答案给用户
 - **验签**：`/v1/agent/chat`、`/v1/kb/documents` 先验 HMAC 签名（规范化：排序键 + 无空格 + UTF-8 原文），trace id 原样回带
 
 ## 验收（已实测通过）
@@ -61,6 +61,10 @@ LangGraph 状态图，Router 模型分类三路分流：
 4. 计算走 tool、知识库走 rag、闲聊走 refuse 三路分流
 5. 双栈对话全链路：JWT → Java 落库 → HMAC 签名调 Python → 带引用答案 + trace 跨栈一致
 6. 直调 Python 不带签名返回 401 bad signature
+7. 文件上传入库两次，第二次 duplicate 去重生效
+8. Docker Compose 三容器一键起，MySQL healthy
+9. 语义校验自测四条全 PASS：真答案 0.9161 通过、改数字（5天→30天）0.8854 被数字比对拦截、张冠李戴 0.6005 拦截、带数字无引用拦截
+10. 前端页面登录/上传/对话全流程，引用原文、verdict、trace 同屏展示
 
 ## 本地运行
 
@@ -68,7 +72,7 @@ Java 服务：
 
 1. MySQL 8 执行 `java-service/src/main/resources/db/schema.sql` 建库建表
 2. 设置环境变量 `DB_PASSWORD` 为本地 MySQL 密码
-3. 启动 `JavaServiceApplication`，服务监听 8080
+3. 启动 `JavaServiceApplication`，服务监听 8080，浏览器打开 http://127.0.0.1:8080 即前端页面（登录/上传/对话）
 
 Python 网关：
 
@@ -91,7 +95,10 @@ dualstack-multiagent-platform/
 │       └── security/ service/ config/
 ├── python-agent/     # Python：FastAPI + LangGraph
 │   ├── main.py       # 状态图 + 验签接口
-│   ├── rag.py        # 切块 / 向量检索 / rerank
+│   ├── rag.py        # LangChain 加载切分 / 向量检索 / rerank / 去重
+│   ├── verify.py     # 语义引用校验（数字比对 + 余弦）
+│   ├── test_verify.py# 校验自测与门槛校准
 │   └── tools.py      # AST 白名单计算器
+├── docker-compose.yml# MySQL + Java + Python 三容器一键起
 └── README.md
 ```
