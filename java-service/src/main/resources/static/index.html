@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>双栈多 Agent 智能业务助手</title>
+    <style>
+        * { box-sizing: border-box; margin: 0; }
+        body { font-family: "Segoe UI", "Microsoft YaHei", sans-serif; background: #0f1115; color: #e6e6e6; height: 100vh; display: flex; flex-direction: column; }
+        header { padding: 14px 20px; border-bottom: 1px solid #262a33; display: flex; justify-content: space-between; align-items: center; }
+        header h1 { font-size: 17px; font-weight: 600; }
+        header .sub { color: #8a919e; font-size: 12px; margin-top: 2px; }
+        #userbar { font-size: 13px; color: #8a919e; }
+        #userbar button { margin-left: 10px; }
+        button { background: #2f6fed; color: #fff; border: 0; border-radius: 6px; padding: 8px 16px; cursor: pointer; font-size: 14px; }
+        button:disabled { background: #3a3f4a; cursor: wait; }
+        button.ghost { background: transparent; border: 1px solid #3a3f4a; color: #c9ced8; }
+        input { background: #171a21; border: 1px solid #2c313c; border-radius: 6px; color: #e6e6e6; padding: 9px 12px; font-size: 14px; }
+        #auth { max-width: 360px; margin: 8vh auto; width: 92%; background: #171a21; border: 1px solid #262a33; border-radius: 12px; padding: 26px; }
+        #auth h2 { font-size: 16px; margin-bottom: 16px; }
+        #auth input { width: 100%; margin-bottom: 12px; }
+        #auth .row { display: flex; gap: 10px; }
+        #auth .row button { flex: 1; }
+        #authMsg { color: #ff7b72; font-size: 13px; min-height: 18px; margin-top: 10px; }
+        #main { flex: 1; display: none; flex-direction: column; max-width: 860px; width: 100%; margin: 0 auto; padding: 0 16px; min-height: 0; }
+        #msgs { flex: 1; overflow-y: auto; padding: 18px 0; }
+        .msg { margin-bottom: 16px; display: flex; }
+        .msg.me { justify-content: flex-end; }
+        .bubble { max-width: 78%; padding: 11px 15px; border-radius: 12px; line-height: 1.65; font-size: 14.5px; white-space: pre-wrap; word-break: break-word; }
+        .me .bubble { background: #2f6fed; color: #fff; border-bottom-right-radius: 4px; }
+        .ai .bubble { background: #1b1f28; border: 1px solid #262a33; border-bottom-left-radius: 4px; }
+        .meta { margin-top: 8px; font-size: 12px; color: #8a919e; display: flex; flex-wrap: wrap; gap: 6px; }
+        .tag { border: 1px solid #2c313c; border-radius: 20px; padding: 2px 9px; }
+        .tag.ok { color: #3fb68b; border-color: #24513f; }
+        .tag.bad { color: #ff7b72; border-color: #5a2d2a; }
+        .cite { margin-top: 8px; font-size: 12.5px; color: #aab2c0; background: #14171e; border-left: 3px solid #2f6fed; padding: 8px 11px; border-radius: 0 6px 6px 0; }
+        .cite b { color: #e6e6e6; }
+        #composer { border-top: 1px solid #262a33; padding: 14px 0 18px; }
+        #composer .row { display: flex; gap: 10px; }
+        #q { flex: 1; }
+        #uploadRow { display: flex; gap: 10px; align-items: center; margin-bottom: 10px; font-size: 13px; color: #8a919e; }
+        #uploadMsg { color: #3fb68b; }
+    </style>
+</head>
+<body>
+<header>
+    <div>
+        <h1>双栈多 Agent 智能业务助手</h1>
+        <div class="sub">Java 业务底座 · Python LangGraph 编排 · 前端只面对 Java</div>
+    </div>
+    <div id="userbar"></div>
+</header>
+
+<section id="auth">
+    <h2>登录 / 注册租户</h2>
+    <input id="tenant" placeholder="租户名，如 team-a">
+    <input id="username" placeholder="用户名">
+    <input id="password" type="password" placeholder="密码（注册至少 6 位）">
+    <div class="row">
+        <button id="loginBtn">登录</button>
+        <button id="registerBtn" class="ghost">注册新租户</button>
+    </div>
+    <div id="authMsg"></div>
+</section>
+
+<section id="main">
+    <div id="msgs"></div>
+    <div id="composer">
+        <div id="uploadRow">
+            <span>知识库入库（需 kb:upload 权限）：</span>
+            <input type="file" id="file" accept=".md,.txt,.pdf,.docx">
+            <button id="uploadBtn" class="ghost">上传</button>
+            <span id="uploadMsg"></span>
+        </div>
+        <div class="row">
+            <input id="q" placeholder="问点什么，如：年假有几天 / 计算 (3+5)*2">
+            <button id="sendBtn">发送</button>
+        </div>
+    </div>
+</section>
+
+<script>
+    const $ = id => document.getElementById(id);
+    let token = localStorage.getItem("token") || "";
+    let role = localStorage.getItem("role") || "";
+    let conversationId = null;
+
+    function showMain() {
+        $("auth").style.display = token ? "none" : "block";
+        $("main").style.display = token ? "flex" : "none";
+        $("userbar").innerHTML = token
+            ? `角色 ${role} <button class="ghost" onclick="logout()">退出</button>` : "";
+    }
+    function logout() {
+        token = ""; role = ""; conversationId = null;
+        localStorage.removeItem("token"); localStorage.removeItem("role");
+        $("msgs").innerHTML = ""; showMain();
+    }
+
+    async function api(path, options = {}) {
+        const headers = { ...(options.headers || {}) };
+        if (token) headers["Authorization"] = "Bearer " + token;
+        const resp = await fetch(path, { ...options, headers });
+        const body = await resp.json().catch(() => ({}));
+        if (!resp.ok || (body.code && body.code !== 200)) {
+            throw new Error(body.message || ("请求失败 " + resp.status));
+        }
+        return body.data;
+    }
+
+    async function auth(path) {
+        $("authMsg").textContent = "";
+        try {
+            const data = await api(path, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    tenantName: $("tenant").value.trim(),
+                    username: $("username").value.trim(),
+                    password: $("password").value
+                })
+            });
+            token = data.token; role = data.role;
+            localStorage.setItem("token", token);
+            localStorage.setItem("role", role);
+            showMain();
+            addMsg("ai", "登录成功。先上传一份员工手册到知识库，再问我年假有几天。");
+        } catch (e) { $("authMsg").textContent = e.message; }
+    }
+    $("loginBtn").onclick = () => auth("/api/auth/login");
+    $("registerBtn").onclick = () => auth("/api/auth/register");
+
+    function addMsg(who, text, extraHtml = "") {
+        const div = document.createElement("div");
+        div.className = "msg " + who;
+        div.innerHTML = `<div class="bubble"></div>`;
+        div.querySelector(".bubble").textContent = text;
+        if (extraHtml) div.querySelector(".bubble").insertAdjacentHTML("beforeend", extraHtml);
+        $("msgs").appendChild(div);
+        $("msgs").scrollTop = $("msgs").scrollHeight;
+        return div;
+    }
+
+    function esc(s) {
+        return String(s ?? "").replace(/[&<>"']/g,
+            c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+    }
+
+    async function send() {
+        const question = $("q").value.trim();
+        if (!question) return;
+        $("q").value = "";
+        addMsg("me", question);
+        $("sendBtn").disabled = true;
+        const waiting = addMsg("ai", "思考中…");
+        try {
+            const outer = await api("/api/chat", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ question, conversationId })
+            });
+            conversationId = outer.conversationId ?? conversationId;
+            const d = outer.data || {};
+            const verdictOk = d.verdict === "accept";
+            let html = `<div class="meta">
+      <span class="tag">route: ${esc(d.route)}</span>
+      <span class="tag ${verdictOk ? "ok" : "bad"}">verdict: ${esc(d.verdict)}</span>
+      <span class="tag">trace: ${esc(outer.trace_id || "-")}</span>
+      <span class="tag">会话 #${esc(conversationId ?? "-")}</span></div>`;
+            for (const s of (d.sources || [])) {
+                html += `<div class="cite"><b>[${s.index}] ${esc(s.title)}</b><br>${esc(s.text)}</div>`;
+            }
+            waiting.remove();
+            addMsg("ai", d.answer || "(空回复)", html);
+        } catch (e) {
+            waiting.remove();
+            addMsg("ai", "出错了：" + e.message);
+        } finally { $("sendBtn").disabled = false; $("q").focus(); }
+    }
+    $("sendBtn").onclick = send;
+    $("q").addEventListener("keydown", e => { if (e.key === "Enter") send(); });
+
+    $("uploadBtn").onclick = async () => {
+        const f = $("file").files[0];
+        if (!f) { $("uploadMsg").textContent = "先选文件"; return; }
+        const form = new FormData();
+        form.append("file", f);
+        $("uploadBtn").disabled = true;
+        try {
+            const outer = await api("/api/kb/upload", { method: "POST", body: form });
+            const d = outer.data || outer;
+            $("uploadMsg").textContent = d.duplicate
+                ? "已入库过，重复文件已去重" : `入库成功，${d.chunks} 个块`;
+        } catch (e) { $("uploadMsg").textContent = "上传失败：" + e.message; }
+        finally { $("uploadBtn").disabled = false; }
+    };
+
+    showMain();
+</script>
+</body>
+</html>

@@ -12,6 +12,7 @@ from pydantic import BaseModel
 
 import rag
 import tools
+import verify
 
 LLM_URL = "https://api.siliconflow.cn/v1/chat/completions"
 LLM_MODEL = "deepseek-ai/DeepSeek-V3"
@@ -35,6 +36,8 @@ class AgentState(TypedDict):
     route: str
     answer: str
     citations: list[dict]
+    sources: list[dict]
+    review_detail: dict
     verdict: str
     attempts: int
     reviewed: bool
@@ -58,7 +61,8 @@ def router_node(state: AgentState) -> AgentState:
 def rag_node(state: AgentState) -> AgentState:
     hits = rag.retrieve(state["tenant_id"], state["question"])
     if not hits:
-        return {**state, "answer": "知识库里没有找到相关内容。", "citations": []}
+        return {**state, "answer": "知识库里没有找到相关内容。",
+                "citations": [], "sources": []}
     context = "\n\n".join(f"[{i + 1}] {h['text']}" for i, h in enumerate(hits))
     answer = llm([
         {"role": "system", "content":
@@ -67,7 +71,10 @@ def rag_node(state: AgentState) -> AgentState:
     ])
     citations = [{"index": i + 1, "title": h["title"], "score": h["score"]}
                  for i, h in enumerate(hits)]
-    return {**state, "answer": answer, "citations": citations}
+    sources = [{"index": i + 1, "title": h["title"], "text": h["text"]}
+               for i, h in enumerate(hits)]
+    return {**state, "answer": answer, "citations": citations,
+            "sources": sources}
 
 
 def tool_node(state: AgentState) -> AgentState:
@@ -81,24 +88,36 @@ def tool_node(state: AgentState) -> AgentState:
         answer = f"{expr} = {result}"
     except Exception:
         answer = "这个计算我处理不了，请换个问法。"
-    return {**state, "answer": answer, "citations": []}
+    return {**state, "answer": answer, "citations": [], "sources": []}
 
 
 def review_node(state: AgentState) -> AgentState:
     if state["route"] == "rag" and state["citations"]:
         used = {int(n) for n in re.findall(r"\[(\d+)\]", state["answer"])}
         valid = {c["index"] for c in state["citations"]}
-        if not used or not used <= valid:
-            verdict = "retry" if state["attempts"] < 1 else "refuse"
-            return {**state, "verdict": verdict, "reviewed": False,
-                    "attempts": state["attempts"] + 1}
+        detail = {}
+        ok = bool(used) and used <= valid
+        if ok:
+            detail = verify.verify_answer(state["answer"], state["sources"])
+            ok = detail["ok"]
+        if not ok:
+            if state["attempts"] < 1:
+                return {**state, "verdict": "retry", "reviewed": False,
+                        "review_detail": detail,
+                        "attempts": state["attempts"] + 1}
+            return {**state, "verdict": "refuse", "reviewed": False,
+                    "review_detail": detail,
+                    "answer": "答案未通过引用校验，已拦截，请换个问法或补充知识库。"}
+        return {**state, "verdict": "accept", "reviewed": True,
+                "review_detail": detail}
     ok = bool(state["answer"].strip())
     return {**state, "verdict": "accept" if ok else "refuse", "reviewed": ok}
 
 
 def refuse_node(state: AgentState) -> AgentState:
     return {**state, "answer": "这个问题我处理不了，请换个问法。",
-            "citations": [], "verdict": "refuse", "reviewed": True}
+            "citations": [], "sources": [], "verdict": "refuse",
+            "reviewed": True}
 
 
 def after_review(state: AgentState) -> str:
@@ -134,7 +153,7 @@ def canonical(payload: dict) -> bytes:
                       separators=(",", ":")).encode()
 
 
-def verify(body: bytes, x_sign: str):
+def verify_sign(body: bytes, x_sign: str):
     expect = hmac.new(INTERNAL_SECRET.encode(), body, hashlib.sha256).hexdigest()
     if not hmac.compare_digest(expect, x_sign):
         raise HTTPException(status_code=401, detail="bad signature")
@@ -144,7 +163,7 @@ def verify(body: bytes, x_sign: str):
 async def ingest_document(tenant_id: int = Form(...),
                           file: UploadFile = File(...),
                           x_sign: str = Header(default="")):
-    verify(canonical({"tenant_id": tenant_id, "filename": file.filename}), x_sign)
+    verify_sign(canonical({"tenant_id": tenant_id, "filename": file.filename}), x_sign)
     data = await file.read()
     try:
         text = rag.parse_file(file.filename, data)
@@ -158,8 +177,9 @@ async def ingest_document(tenant_id: int = Form(...),
 def chat(req: ChatRequest,
          x_sign: str = Header(default=""),
          x_trace_id: str = Header(default="")):
-    verify(canonical(req.model_dump()), x_sign)
+    verify_sign(canonical(req.model_dump()), x_sign)
     result = agent.invoke({"question": req.question, "tenant_id": req.tenant_id,
                            "route": "", "answer": "", "citations": [],
+                           "sources": [], "review_detail": {},
                            "verdict": "", "attempts": 0, "reviewed": False})
     return {"code": 0, "data": result, "trace_id": x_trace_id}

@@ -1,12 +1,12 @@
 import hashlib
-import io
 import os
+import tempfile
 import uuid
 
 import chromadb
 import httpx
-from docx import Document
-from pypdf import PdfReader
+from langchain_community.document_loaders import Docx2txtLoader, PyPDFLoader, TextLoader
+from langchain_text_splitters import MarkdownHeaderTextSplitter, RecursiveCharacterTextSplitter
 
 SILICONFLOW_KEY = os.environ["SILICONFLOW_API_KEY"]
 EMBED_MODEL = "BAAI/bge-m3"
@@ -19,7 +19,7 @@ def _collection(tenant_id: int):
     return _client.get_or_create_collection(f"tenant_{tenant_id}")
 
 
-def _embed(texts: list[str]) -> list[list[float]]:
+def embed_texts(texts: list[str]) -> list[list[float]]:
     resp = httpx.post(
         "https://api.siliconflow.cn/v1/embeddings",
         headers={"Authorization": f"Bearer {SILICONFLOW_KEY}"},
@@ -31,35 +31,47 @@ def _embed(texts: list[str]) -> list[list[float]]:
 
 
 def split_markdown(text: str, max_chars: int = 800) -> list[str]:
-    chunks, current = [], ""
-    for line in text.splitlines():
-        if line.startswith("#") and current.strip():
-            chunks.append(current.strip())
-            current = line + "\n"
-        else:
-            current += line + "\n"
-    if current.strip():
-        chunks.append(current.strip())
-    out = []
-    for c in chunks:
-        while len(c) > max_chars:
-            out.append(c[:max_chars])
-            c = c[max_chars:]
-        out.append(c)
-    return [c for c in out if c.strip()]
+    header_splitter = MarkdownHeaderTextSplitter(
+        headers_to_split_on=[("#", "h1"), ("##", "h2"), ("###", "h3")])
+    sections = header_splitter.split_text(text)
+    if not sections:
+        sections = []
+        from langchain_core.documents import Document
+        sections = [Document(page_content=text)]
+    char_splitter = RecursiveCharacterTextSplitter(
+        chunk_size=max_chars, chunk_overlap=50)
+    chunks = []
+    for doc in char_splitter.split_documents(sections):
+        content = doc.page_content.strip()
+        if content:
+            chunks.append(content)
+    return chunks
 
 
 def parse_file(filename: str, data: bytes) -> str:
     name = filename.lower()
     if name.endswith((".md", ".markdown", ".txt")):
-        return data.decode("utf-8", errors="ignore")
-    if name.endswith(".pdf"):
-        reader = PdfReader(io.BytesIO(data))
-        return "\n".join(page.extract_text() or "" for page in reader.pages)
-    if name.endswith(".docx"):
-        doc = Document(io.BytesIO(data))
-        return "\n".join(p.text for p in doc.paragraphs)
-    raise ValueError(f"不支持的文件类型: {filename}")
+        suffix = ".md"
+        loader_cls = TextLoader
+    elif name.endswith(".pdf"):
+        suffix = ".pdf"
+        loader_cls = PyPDFLoader
+    elif name.endswith(".docx"):
+        suffix = ".docx"
+        loader_cls = Docx2txtLoader
+    else:
+        raise ValueError(f"不支持的文件类型: {filename}")
+    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as f:
+        f.write(data)
+        path = f.name
+    try:
+        if loader_cls is TextLoader:
+            docs = TextLoader(path, encoding="utf-8").load()
+        else:
+            docs = loader_cls(path).load()
+        return "\n".join(d.page_content for d in docs)
+    finally:
+        os.unlink(path)
 
 
 def ingest(tenant_id: int, title: str, text: str) -> dict:
@@ -71,7 +83,7 @@ def ingest(tenant_id: int, title: str, text: str) -> dict:
     chunks = split_markdown(text)
     col.add(
         ids=[uuid.uuid4().hex for _ in chunks],
-        embeddings=_embed(chunks),
+        embeddings=embed_texts(chunks),
         documents=chunks,
         metadatas=[{"title": title, "chunk": i, "doc_hash": doc_hash}
                    for i in range(len(chunks))],
@@ -84,7 +96,7 @@ def retrieve(tenant_id: int, question: str, top_k: int = 3) -> list[dict]:
     if col.count() == 0:
         return []
     hits = col.query(
-        query_embeddings=_embed([question]),
+        query_embeddings=embed_texts([question]),
         n_results=min(10, col.count()),
     )
     docs = hits["documents"][0]
